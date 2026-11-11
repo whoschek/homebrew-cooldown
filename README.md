@@ -34,6 +34,12 @@ To use a different cooldown window:
 ./brew_outdated_cooldown.py --min-age-days=14
 ```
 
+To bypass the cooldown for selected packages, use a comma-separated list:
+
+```bash
+./brew_outdated_cooldown.py --ignore-age=lz4,ca-certificates
+```
+
 ## Why
 
 Homebrew makes it easy to upgrade everything right away. That is convenient, but it also means you can pull in
@@ -78,7 +84,7 @@ node (25.8.2) < 25.9.0_1 (8 days ago, sqlite 0 days ago)
 - `pkg ... (10 days ago, dep 1 day ago)` means the package itself is older, but its newest transitive Homebrew
   dependency is only 1 day old.
 - `unknown age` means the tap git history could not be resolved for that entry. Unknown ages are excluded from the
-  proposed upgrade command.
+  proposed upgrade command unless explicitly overridden with `--ignore-age`.
 
 ## What It Does
 
@@ -92,12 +98,12 @@ node (25.8.2) < 25.9.0_1 (8 days ago, sqlite 0 days ago)
    - the package age is at least `--min-age-days`;
    - every transitive Homebrew dependency age is known; and
    - the newest transitive Homebrew dependency is also at least `--min-age-days`.
-5. It prints three sections:
+5. It prints the following sections, preceded by ignored packages and their real ages when `--ignore-age` is supplied:
    - all outdated packages;
    - the leaf formulae and installed leaf casks subset; and
    - a non-executed proposed `brew upgrade ...` command.
 
-If a relevant age cannot be determined, that package is not proposed for upgrade.
+If a relevant age cannot be determined and is not explicitly overridden, that package is not proposed for upgrade.
 
 ## Notes
 

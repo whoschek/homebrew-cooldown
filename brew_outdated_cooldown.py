@@ -23,6 +23,8 @@ https://nesbitt.io/2026/03/04/package-managers-need-to-cool-down.html
 Package age loosely corresponds to how many days ago a package version was released.
 More precisely, package age is determined by the most recent git commit touching the local Homebrew tap definition file. If
 that timestamp cannot be determined, the age is reported as unknown.
+`--ignore-age=package1,package2` bypasses those packages' age checks, retaining their real ages in the output. Their
+dependencies are still checked. A leading section shows matching packages from the loaded metadata; unknown names are skipped.
 
 Output section `Proposed upgrade command for leaf formulae and casks (not executed)`:
 - Lists the subset of `brew outdated` formulae that are either in `brew leaves` or installed leaf casks.
@@ -87,8 +89,8 @@ if sys.version_info < MIN_PYTHON_VERSION:
 def main() -> int:
     """Render the outdated package report and proposed upgrade command.
 
-    Assumes Homebrew is installed and reachable in PATH. The report keeps the existing upgrade suggestion while enriching
-    each line with rounded-down release-age metadata.
+    Assumes Homebrew is installed and reachable in PATH. All sections share computed ages. Ignored packages retain their
+    real ages for display while bypassing age checks; their transitive dependencies are still checked.
     """
 
     brew = shutil.which("brew")
@@ -98,6 +100,7 @@ def main() -> int:
 
     cli_args = _parse_cli_args(sys.argv[1:])
     min_age_days = cli_args["min_age_days"]
+    ignore_age = cli_args["ignore_age"]
     outdated = _run_brew_json(brew, ["outdated", "--json=v2"])
     verbose_output = _run_brew(brew, ["outdated", "--verbose"]).strip()
     leaves_output = _run_brew(brew, ["leaves"])
@@ -114,13 +117,25 @@ def main() -> int:
         return 0
 
     info_by_token = _load_outdated_info(brew, outdated)
+    ignore_age = ignore_age.intersection(info_by_token)
+    ignored_tokens = ignore_age.union(
+        token for token, info in info_by_token.items() if not ignore_age.isdisjoint(_formula_identity_tokens(info))
+    )
+    age_by_token = _build_age_by_token(outdated, info_by_token, ignored_tokens)
+    if cli_args["ignore_age"]:
+        print("Ignored packages and their real ages:")
+        for token in sorted(ignore_age):
+            age = age_by_token[token]
+            label = _age_info_label(age["days"], source=age["source"])["label"]
+            print(f"{_package_version_line(token, info_by_token[token])} ({label})")
+        print()
+
     leaf_cask_tokens = _leaf_cask_tokens(info_by_token)
     selected_tokens = _preferred_upgrade_tokens(
         outdated,
         leaf_formula_tokens=leaf_formula_tokens,
         leaf_cask_tokens=leaf_cask_tokens,
     )
-    age_by_token = _build_age_by_token(outdated, info_by_token)
     rendered_lines = _rendered_report_lines(lines, age_by_token)
     upgrade_candidates: list[str] = []
 
@@ -132,7 +147,7 @@ def main() -> int:
         if (
             age_info is not None
             and token in selected_tokens
-            and _is_upgrade_candidate(age_info, min_age_days=min_age_days)
+            and _is_upgrade_candidate(age_info, min_age_days=min_age_days, ignore_age=token in ignored_tokens)
         ):
             upgrade_candidates.append(token)
 
@@ -187,6 +202,7 @@ class AgeInfo(TypedDict):
 
 class ParsedCliArgs(TypedDict):
     min_age_days: int
+    ignore_age: frozenset[str]
 
 
 def _parse_cli_args(args: list[str]) -> ParsedCliArgs:
@@ -197,9 +213,18 @@ def _parse_cli_args(args: list[str]) -> ParsedCliArgs:
         default=7,
         help="Minimum age in days required for proposed upgrades. Default: 7.",
     )
+    parser.add_argument(
+        "--ignore-age",
+        type=lambda value: frozenset(package.strip() for package in value.strip().split(",")) - {""},
+        default=frozenset(),
+        metavar="PACKAGES",
+        help="Comma-separated package names to ignore when calculating the proposed upgrade command. "
+        "Their transitive dependencies are still checked independently. Default: ''.",
+    )
     namespace = parser.parse_args(args)
     return {
         "min_age_days": namespace.min_age_days,
+        "ignore_age": namespace.ignore_age,
     }
 
 
@@ -404,14 +429,38 @@ def _formula_identity_tokens(entry: dict[str, Any]) -> tuple[str, ...]:
     return tuple(tokens)
 
 
+def _package_version_line(token: str, info: dict[str, Any]) -> str:
+    """Format installed and available versions using Homebrew's outdated status.
+
+    Assumes formula metadata stores stable versions and revisions separately, while cask versions are opaque strings.
+    Using Homebrew's status avoids comparing version strings with incompatible version schemes.
+    """
+    if _is_cask_info(info):
+        installed = info.get("installed") or "not installed"
+        current = info.get("version") or "unknown"
+    else:
+        installed = ", ".join(
+            entry["version"] for entry in info.get("installed", []) if entry.get("version")
+        ) or ("not installed" if "installed" in info else "unknown")
+        versions = info.get("versions") or {}
+        current = versions.get("stable") or versions.get("head") or "unknown"
+        revision = info.get("revision", 0)
+        if versions.get("stable") and revision:
+            current = f"{current}_{revision}"
+    separator = "<" if info.get("outdated") else "="
+    return f"{token} ({installed}) {separator} {current}"
+
+
 def _build_age_by_token(
     outdated: dict[str, Any],
     info_by_token: dict[str, dict[str, Any]],
+    ignore_age: frozenset[str] = frozenset(),
 ) -> dict[str, AgeInfo]:
     """Resolve rounded-down release ages and source labels for each token.
 
     Assumes each token can be processed independently from its package metadata. A second pass decorates each outdated
-    formula or cask with the newest runtime dependency when that dependency release is newer than the package release.
+    formula or cask with the newest non-ignored dependency. Real ages remain unchanged, including unknown ages; dependency
+    checks are retained so an ignored package with unknown age cannot bypass checks of its dependencies.
     """
 
     now = datetime.now(timezone.utc)
@@ -453,10 +502,8 @@ def _build_age_by_token(
         age_info = age_by_token.get(token)
         age_days = age_info["days"] if age_info else None
         age_source = age_info["source"] if age_info else None
-        if not isinstance(age_days, int) or not isinstance(age_source, str):
-            continue
         dependency_status = _newest_runtime_dependency_status(
-            token, info_by_token, age_by_token
+            token, info_by_token, age_by_token, ignore_age
         )
         age_by_token[token] = _age_info_label(
             age_days,
@@ -478,10 +525,8 @@ def _build_age_by_token(
         age_info = age_by_token.get(token)
         age_days = age_info["days"] if age_info else None
         age_source = age_info["source"] if age_info else None
-        if not isinstance(age_days, int) or not isinstance(age_source, str):
-            continue
         dependency_status = _newest_runtime_dependency_status(
-            token, info_by_token, age_by_token
+            token, info_by_token, age_by_token, ignore_age
         )
         age_by_token[token] = _age_info_label(
             age_days,
@@ -560,15 +605,15 @@ def _age_info_label(
     }
 
 
-def _is_upgrade_candidate(age_info: AgeInfo, min_age_days: int = 7) -> bool:
-    """Return True when the package and newest runtime dependency satisfy the minimum age.
+def _is_upgrade_candidate(age_info: AgeInfo, min_age_days: int = 7, ignore_age: bool = False) -> bool:
+    """Check the package and its non-ignored dependencies against the cooldown.
 
-    Assumes `age_info` comes from `_age_info_label`. A package without runtime dependencies uses only its own age; unknown
-    dependency ages fail closed. The caller supplies the minimum acceptable age in days, which may be zero.
+    Assumes dependency metadata already excludes ignored ages. Bypassing the package's age check is equivalent to assigning
+    max(365, min_age_days + 1) days, which always passes. Unknown non-ignored ages still fail closed.
     """
 
     age_days = age_info.get("days")
-    if not isinstance(age_days, int) or age_days < min_age_days:
+    if not ignore_age and (not isinstance(age_days, int) or age_days < min_age_days):
         return False
 
     has_runtime_dependencies = age_info.get("has_runtime_dependencies")
@@ -610,15 +655,17 @@ def _newest_runtime_dependency_status(
     token: str,
     info_by_token: dict[str, dict[str, Any]],
     age_by_token: dict[str, AgeInfo],
+    ignore_age: frozenset[str] = frozenset(),
 ) -> RuntimeDependencyStatus:
-    """Return dependency-age metadata for one package's Homebrew dependency graph.
+    """Return age metadata for dependencies whose ages are not ignored.
 
-    Assumes `info_by_token` contains the currently known Homebrew metadata closure for the outdated roots. Walking that
-    closure lets casks inherit the transitive dependencies of their direct cask and formula prerequisites. Missing
-    dependency ages are treated as unknown so proposal gating can fail closed.
+    Assumes metadata contains the known dependency graph. Filter after traversing the entire graph so ignoring a package
+    does not hide its dependencies. Unknown ages of remaining dependencies fail closed.
     """
 
-    dependency_tokens = _transitive_runtime_dependency_tokens(token, info_by_token)
+    dependency_tokens = tuple(
+        name for name in _transitive_runtime_dependency_tokens(token, info_by_token) if name not in ignore_age
+    )
     if len(dependency_tokens) == 0:
         return {
             "has_runtime_dependencies": False,
