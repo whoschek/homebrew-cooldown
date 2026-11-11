@@ -65,7 +65,9 @@ uv (0.11.2) < 0.11.3 (7 days ago)
 Proposed upgrade command for leaf formulae and casks (not executed): brew upgrade --dry-run iterm2 uv
 """
 
-from __future__ import annotations
+from __future__ import (
+    annotations,
+)
 import argparse
 import json
 import os
@@ -73,11 +75,24 @@ import shlex
 import shutil
 import subprocess
 import sys
-from concurrent.futures import as_completed
-from concurrent.futures.thread import ThreadPoolExecutor
-from datetime import datetime, timezone
-from functools import cache
-from typing import Any, TypedDict, cast
+from concurrent.futures import (
+    as_completed,
+)
+from concurrent.futures.thread import (
+    ThreadPoolExecutor,
+)
+from datetime import (
+    datetime,
+    timezone,
+)
+from functools import (
+    cache,
+)
+from typing import (
+    Any,
+    TypedDict,
+    cast,
+)
 
 SOURCE_TAP_GIT = "TAP"
 
@@ -85,6 +100,7 @@ MIN_PYTHON_VERSION = (3, 9)
 if sys.version_info < MIN_PYTHON_VERSION:
     print(f"ERROR: This program requires Python version >= {'.'.join(map(str, MIN_PYTHON_VERSION))}!")
     sys.exit(3)
+
 
 def main() -> int:
     """Render the outdated package report and proposed upgrade command.
@@ -104,15 +120,8 @@ def main() -> int:
     outdated = _run_brew_json(brew, ["outdated", "--json=v2"])
     verbose_output = _run_brew(brew, ["outdated", "--verbose"]).strip()
     leaves_output = _run_brew(brew, ["leaves"])
-    leaf_formula_tokens = frozenset(
-        line.strip() for line in leaves_output.splitlines() if line.strip()
-    )
-
-    lines = (
-        verbose_output.splitlines()
-        if verbose_output
-        else _fallback_verbose_lines(outdated)
-    )
+    leaf_formula_tokens = frozenset(line.strip() for line in leaves_output.splitlines() if line.strip())
+    lines = verbose_output.splitlines() if verbose_output else _fallback_verbose_lines(outdated)
     if not lines:
         return 0
 
@@ -161,9 +170,7 @@ def main() -> int:
     print()
     if upgrade_candidates:
         quoted = " ".join(shlex.quote(token) for token in upgrade_candidates)
-        print(
-            f"Proposed upgrade command for leaf formulae and casks (not executed): brew upgrade --dry-run {quoted}"
-        )
+        print(f"Proposed upgrade command for leaf formulae and casks (not executed): brew upgrade --dry-run {quoted}")
     else:
         print(
             f"Proposed upgrade command for leaf formulae and casks (not executed): "
@@ -304,6 +311,7 @@ def _run_brew(brew: str, args: list[str]) -> str:
 
     proc = subprocess.run(
         [brew, *args],
+        check=False,
         capture_output=True,
         text=True,
         env=_brew_env(),
@@ -328,9 +336,7 @@ def _brew_env() -> dict[str, str]:
     return env
 
 
-def _load_outdated_info(
-    brew: str, outdated: dict[str, Any]
-) -> dict[str, dict[str, Any]]:
+def _load_outdated_info(brew: str, outdated: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """Load detailed Homebrew metadata for outdated roots and their runtime dependencies.
 
     Assumes formula payloads expose runtime formula dependencies while installed casks expose direct cask and formula
@@ -352,39 +358,23 @@ def _load_outdated_info(
 
     attempted_formula_tokens: set[str] = set()
     attempted_cask_tokens: set[str] = set()
-    pending_formula_tokens, pending_cask_tokens = _collect_missing_runtime_dependency_tokens(
-        info_by_token
-    )
+    pending_formula_tokens, pending_cask_tokens = _collect_missing_runtime_dependency_tokens(info_by_token)
     while pending_formula_tokens or pending_cask_tokens:
-        pending_formula_tokens = [
-            token
-            for token in pending_formula_tokens
-            if token not in attempted_formula_tokens
-        ]
-        pending_cask_tokens = [
-            token
-            for token in pending_cask_tokens
-            if token not in attempted_cask_tokens
-        ]
+        pending_formula_tokens = [token for token in pending_formula_tokens if token not in attempted_formula_tokens]
+        pending_cask_tokens = [token for token in pending_cask_tokens if token not in attempted_cask_tokens]
         if not pending_formula_tokens and not pending_cask_tokens:
             break
         if pending_formula_tokens:
             attempted_formula_tokens.update(pending_formula_tokens)
-            dependency_info = _run_brew_json(
-                brew, ["info", "--json=v2", *pending_formula_tokens]
-            )
+            dependency_info = _run_brew_json(brew, ["info", "--json=v2", *pending_formula_tokens])
             for entry in dependency_info.get("formulae", []):
                 _index_formula_info(info_by_token, entry)
         if pending_cask_tokens:
             attempted_cask_tokens.update(pending_cask_tokens)
-            dependency_info = _run_brew_json(
-                brew, ["info", "--json=v2", "--cask", *pending_cask_tokens]
-            )
+            dependency_info = _run_brew_json(brew, ["info", "--json=v2", "--cask", *pending_cask_tokens])
             for entry in dependency_info.get("casks", []):
                 info_by_token[entry["token"]] = entry
-        pending_formula_tokens, pending_cask_tokens = _collect_missing_runtime_dependency_tokens(
-            info_by_token
-        )
+        pending_formula_tokens, pending_cask_tokens = _collect_missing_runtime_dependency_tokens(info_by_token)
 
     return info_by_token
 
@@ -439,9 +429,9 @@ def _package_version_line(token: str, info: dict[str, Any]) -> str:
         installed = info.get("installed") or "not installed"
         current = info.get("version") or "unknown"
     else:
-        installed = ", ".join(
-            entry["version"] for entry in info.get("installed", []) if entry.get("version")
-        ) or ("not installed" if "installed" in info else "unknown")
+        installed = ", ".join(entry["version"] for entry in info.get("installed", []) if entry.get("version")) or (
+            "not installed" if "installed" in info else "unknown"
+        )
         versions = info.get("versions") or {}
         current = versions.get("stable") or versions.get("head") or "unknown"
         revision = info.get("revision", 0)
@@ -486,10 +476,7 @@ def _build_age_by_token(
         jobs.append((token, info))
 
     with ThreadPoolExecutor(max_workers=os.cpu_count() or 1) as executor:
-        future_map = {
-            executor.submit(_resolve_age_label, info, now): token
-            for token, info in jobs
-        }
+        future_map = {executor.submit(_resolve_age_label, info, now): token for token, info in jobs}
         for future in as_completed(future_map):
             token = future_map[future]
             try:
@@ -502,20 +489,14 @@ def _build_age_by_token(
         age_info = age_by_token.get(token)
         age_days = age_info["days"] if age_info else None
         age_source = age_info["source"] if age_info else None
-        dependency_status = _newest_runtime_dependency_status(
-            token, info_by_token, age_by_token, ignore_age
-        )
+        dependency_status = _newest_runtime_dependency_status(token, info_by_token, age_by_token, ignore_age)
         age_by_token[token] = _age_info_label(
             age_days,
             source=age_source,
             newest_dependency=dependency_status["label_dependency"],
             has_runtime_dependencies=dependency_status["has_runtime_dependencies"],
-            has_unknown_runtime_dependency_age=dependency_status[
-                "has_unknown_runtime_dependency_age"
-            ],
-            newest_runtime_dependency_days=dependency_status[
-                "newest_runtime_dependency_days"
-            ],
+            has_unknown_runtime_dependency_age=dependency_status["has_unknown_runtime_dependency_age"],
+            newest_runtime_dependency_days=dependency_status["newest_runtime_dependency_days"],
         )
 
     for entry in outdated.get("casks", []):
@@ -525,20 +506,14 @@ def _build_age_by_token(
         age_info = age_by_token.get(token)
         age_days = age_info["days"] if age_info else None
         age_source = age_info["source"] if age_info else None
-        dependency_status = _newest_runtime_dependency_status(
-            token, info_by_token, age_by_token, ignore_age
-        )
+        dependency_status = _newest_runtime_dependency_status(token, info_by_token, age_by_token, ignore_age)
         age_by_token[token] = _age_info_label(
             age_days,
             source=age_source,
             newest_dependency=dependency_status["label_dependency"],
             has_runtime_dependencies=dependency_status["has_runtime_dependencies"],
-            has_unknown_runtime_dependency_age=dependency_status[
-                "has_unknown_runtime_dependency_age"
-            ],
-            newest_runtime_dependency_days=dependency_status[
-                "newest_runtime_dependency_days"
-            ],
+            has_unknown_runtime_dependency_age=dependency_status["has_unknown_runtime_dependency_age"],
+            newest_runtime_dependency_days=dependency_status["newest_runtime_dependency_days"],
         )
 
     return age_by_token
@@ -617,9 +592,7 @@ def _is_upgrade_candidate(age_info: AgeInfo, min_age_days: int = 7, ignore_age: 
         return False
 
     has_runtime_dependencies = age_info.get("has_runtime_dependencies")
-    has_unknown_runtime_dependency_age = age_info.get(
-        "has_unknown_runtime_dependency_age"
-    )
+    has_unknown_runtime_dependency_age = age_info.get("has_unknown_runtime_dependency_age")
     newest_runtime_dependency_days = age_info.get("newest_runtime_dependency_days")
     if has_runtime_dependencies is False:
         return True
@@ -681,21 +654,12 @@ def _newest_runtime_dependency_status(
         if dependency_name == token:
             continue
         dependency_age_info = age_by_token.get(dependency_name)
-        dependency_age_days = (
-            dependency_age_info["days"] if dependency_age_info else None
-        )
-        dependency_age_source = (
-            dependency_age_info["source"] if dependency_age_info else None
-        )
-        if not isinstance(dependency_age_days, int) or not isinstance(
-            dependency_age_source, str
-        ):
+        dependency_age_days = dependency_age_info["days"] if dependency_age_info else None
+        dependency_age_source = dependency_age_info["source"] if dependency_age_info else None
+        if not isinstance(dependency_age_days, int) or not isinstance(dependency_age_source, str):
             has_unknown_runtime_dependency_age = True
             continue
-        if (
-            newest_runtime_dependency_days is None
-            or dependency_age_days < newest_runtime_dependency_days
-        ):
+        if newest_runtime_dependency_days is None or dependency_age_days < newest_runtime_dependency_days:
             newest_runtime_dependency_days = dependency_age_days
             label_dependency = (
                 dependency_name,
@@ -802,9 +766,7 @@ def _cask_dependency_tokens(info: dict[str, Any]) -> tuple[str, ...]:
             continue
         if not isinstance(dependencies, list):
             continue
-        tokens.extend(
-            token for token in dependencies if isinstance(token, str) and token
-        )
+        tokens.extend(token for token in dependencies if isinstance(token, str) and token)
     return tuple(tokens)
 
 
@@ -819,7 +781,7 @@ def _collect_missing_runtime_dependency_tokens(
 
     missing_formula_tokens: set[str] = set()
     missing_cask_tokens: set[str] = set()
-    for token, info in info_by_token.items():
+    for info in info_by_token.values():
         if _is_cask_info(info):
             depends_on = info.get("depends_on")
             if not isinstance(depends_on, dict):
@@ -883,9 +845,7 @@ def _leaf_cask_tokens(info_by_token: dict[str, dict[str, Any]]) -> frozenset[str
     conservative.
     """
 
-    installed_cask_tokens = {
-        token for token, info in info_by_token.items() if _is_installed_cask_info(info)
-    }
+    installed_cask_tokens = {token for token, info in info_by_token.items() if _is_installed_cask_info(info)}
     non_leaf_cask_tokens: set[str] = set()
     for token in installed_cask_tokens:
         for dependency_token in _transitive_runtime_dependency_tokens(token, info_by_token):
@@ -907,6 +867,7 @@ def _tap_repo_path(tap: str) -> str | None:
         return None
     proc = subprocess.run(
         [brew, "--repo", tap],
+        check=False,
         capture_output=True,
         text=True,
         env=_brew_env(),
@@ -927,12 +888,7 @@ def _tap_file_release_timestamp(info: dict[str, Any]) -> datetime | None:
 
     tap = info.get("tap")
     ruby_source_path = info.get("ruby_source_path")
-    if (
-        not isinstance(tap, str)
-        or not tap
-        or not isinstance(ruby_source_path, str)
-        or not ruby_source_path
-    ):
+    if not isinstance(tap, str) or not tap or not isinstance(ruby_source_path, str) or not ruby_source_path:
         return None
 
     repo_path = _tap_repo_path(tap)
@@ -955,6 +911,7 @@ def _tap_file_release_timestamp(info: dict[str, Any]) -> datetime | None:
             "--",
             ruby_source_path,
         ],
+        check=False,
         capture_output=True,
         text=True,
     )
