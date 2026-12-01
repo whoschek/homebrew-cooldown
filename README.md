@@ -100,6 +100,10 @@ node (25.8.2) < 25.9.0_1 (8 days ago, sqlite 0 days ago)
    - the newest transitive Homebrew dependency is also at least `--min-age-days`.
 5. It prints the following sections, preceded by ignored packages and their real ages when `--ignore-age` is supplied:
    - all outdated packages;
+   - outdated formulae with an open OSV.dev vulnerability at or above `--vulnerable-severity` for which a fix has been
+     released. The script scans the outdated formulae together with `brew vulns --fix-available --json`.
+     Choose `low` (the default), `medium`, `high`, or `critical` for a minimum severity, `unknown` to
+     include unrated advisories as well, or `none` to skip the scan and omit this section;
    - the leaf formulae and installed leaf casks subset; and
    - a non-executed proposed `brew upgrade ...` command.
 

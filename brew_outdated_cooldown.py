@@ -39,8 +39,13 @@ checked.
 For formulae, dependency checks include the current candidate formula's required dependencies, including dependencies that
 Homebrew would newly install during `brew upgrade`.
 
-Output sections `Leaf and non-leaf packages` and `Leaf formulae and casks`:
+Output sections:
 - Output section `Leaf and non-leaf packages`: lists every outdated entry reported by `brew outdated`.
+- Output section `Leaf and non-leaf packages that are vulnerable and have a fix available`: lists outdated formulae with an
+  open OSV.dev vulnerability at or above `--vulnerable-severity` (`unknown|low|medium|high|critical|none`, default: `low`)
+  for which a fix has been released. The outdated formulae are scanned together with `brew vulns --fix-available --json`.
+  Use 'unknown' to include both rated and unrated advisories, or 'none' to skip the vulnerability scan and omit its
+  corresponding output section.
 - Output section `Leaf formulae and casks`: lists the subset of `brew outdated`
   formulae that are either in `brew leaves` or installed leaf casks.
 - Each package line starts with Homebrew's verbose outdated line when available, otherwise a synthesized verbose-style line,
@@ -56,6 +61,10 @@ iterm2 (3.5.0) != 3.5.1 (9 days ago)
 jpeg-turbo (3.1.4) < 3.1.4.1 (5 days ago)
 ocrmypdf (17.4.0) < 17.4.0_1 (11 days ago, harfbuzz 1 day ago)
 uv (0.11.2) < 0.11.3 (7 days ago)
+
+Leaf and non-leaf packages that are vulnerable and have a fix available [severity >= low]:
+##### Warning: Vulnerability scans do not scan casks: iterm2
+##### Vulnerability Scan Summary: 0 matches, 4 formulae checked, 0 skipped, 1 cask out of scope
 
 Leaf formulae and casks:
 iterm2 (3.5.0) != 3.5.1 (9 days ago)
@@ -160,6 +169,37 @@ def main() -> int:
         ):
             upgrade_candidates.append(token)
 
+    vulnerable_severity = cli_args["vulnerable_severity"]
+    if vulnerable_severity != "none":
+        print()
+        print(
+            f"Leaf and non-leaf packages that are vulnerable and have a fix available [severity >= {vulnerable_severity}]:"
+        )
+        if verbose_output:
+            formula_lines = [line for line in rendered_lines if " < " in line]  # Homebrew displays " != " for casks.
+        else:
+            formula_lines = rendered_lines[: len(outdated.get("formulae", []))]  # Fallback renders formulae first.
+        formula_names = [entry["name"] for entry in outdated.get("formulae", [])]
+        matches, unassessed = _find_vulnerable_formulae(brew, formula_names, vulnerable_severity)
+        if matches:
+            for line in formula_lines:
+                # Homebrew groups installed kegs by full name, e.g. "jq (1.5, 1.6), user/tools/jq (1.7) < 1.8".
+                installed = line.partition(" < ")[0]
+                if any(_extract_token(group) in matches for group in installed.split("), ")):
+                    print(line)
+        if unassessed:
+            print(f"##### Warning: Vulnerability scan incomplete for: {', '.join(sorted(unassessed))}")
+        checked = len(set(formula_names) - unassessed)
+        casks = outdated.get("casks", [])
+        cask_names = sorted(name for entry in casks if (name := entry.get("name") or entry.get("token")))
+        if cask_names:
+            print(f"##### Warning: Vulnerability scans do not scan casks: {', '.join(cask_names)}")
+        print(
+            f"##### Vulnerability Scan Summary: {len(matches)} {'match' if len(matches) == 1 else 'matches'}, "
+            f"{checked} {'formula' if checked == 1 else 'formulae'} checked, "
+            f"{len(unassessed)} skipped, {len(casks)} {'cask' if len(casks) == 1 else 'casks'} out of scope"
+        )
+
     print()
     print("Leaf formulae and casks:")
     for line in rendered_lines:
@@ -210,6 +250,7 @@ class AgeInfo(TypedDict):
 class ParsedCliArgs(TypedDict):
     min_age_days: int
     ignore_age: frozenset[str]
+    vulnerable_severity: str
 
 
 def _parse_cli_args(args: list[str]) -> ParsedCliArgs:
@@ -222,16 +263,25 @@ def _parse_cli_args(args: list[str]) -> ParsedCliArgs:
     )
     parser.add_argument(
         "--ignore-age",
-        type=lambda value: frozenset(package.strip() for package in value.strip().split(",")) - {""},
+        type=lambda value: frozenset(package.strip() for package in value.strip().split(",")).difference({""}),
         default=frozenset(),
         metavar="PACKAGES",
         help="Comma-separated package names to ignore when calculating the proposed upgrade command. "
         "Their transitive dependencies are still checked independently. Default: ''.",
     )
+    parser.add_argument(
+        "--vulnerable-severity",
+        choices=("unknown", "low", "medium", "high", "critical", "none"),
+        default="low",
+        help="Minimum severity to report for open OSV.dev vulnerabilities with a released fix (default: %(default)s). "
+        "Use 'unknown' to include both rated and unrated advisories, or 'none' to skip the vulnerability scan and omit its "
+        "corresponding output section.",
+    )
     namespace = parser.parse_args(args)
     return {
         "min_age_days": namespace.min_age_days,
         "ignore_age": namespace.ignore_age,
+        "vulnerable_severity": namespace.vulnerable_severity,
     }
 
 
@@ -303,37 +353,65 @@ def _run_brew_json(brew: str, args: list[str]) -> dict[str, Any]:
 
 
 def _run_brew(brew: str, args: list[str]) -> str:
-    """Run one Homebrew subprocess with auto-update disabled.
+    """Return stdout for a Homebrew metadata query, inheriting stderr and propagating a nonzero exit status."""
 
-    Assumes callers want deterministic output without implicit Homebrew updates. Stderr is preserved for operator context
-    while stdout is returned for parsing.
-    """
-
-    proc = subprocess.run(
-        [brew, *args],
-        check=False,
-        capture_output=True,
-        text=True,
-        env=_brew_env(),
-    )
-    if proc.stderr:
-        sys.stderr.write(proc.stderr)
+    proc = _brew_result(brew, args)
     if proc.returncode != 0:
         raise SystemExit(proc.returncode)
     return proc.stdout
 
 
-def _brew_env() -> dict[str, str]:
-    """Return the environment used for Homebrew read-only metadata queries.
-
-    Assumes this script should never trigger an implicit `brew update` while
-    inspecting local metadata. Centralizing the environment avoids helper drift
-    and keeps every Homebrew subprocess consistently read-only.
-    """
-
+def _brew_result(brew: str, args: list[str], *, stderr: int | None = None) -> subprocess.CompletedProcess[str]:
+    """Run a Homebrew metadata query with auto-update disabled."""
     env = os.environ.copy()
     env["HOMEBREW_NO_AUTO_UPDATE"] = "1"
-    return env
+    env["HOMEBREW_NO_COLOR"] = "1"
+    return subprocess.run(
+        [brew, *args],
+        check=False,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=stderr,
+        text=True,
+        env=env,
+    )
+
+
+def _find_vulnerable_formulae(brew: str, tokens: list[str], severity: str) -> tuple[set[str], set[str]]:
+    """Scan named outdated formulae once for open advisories with released fixes and report any unassessed names.
+
+    Homebrew can exit 1 for findings or an incomplete scan. Its JSON coverage identifies findings based on stale recipes.
+    """
+    if not tokens:
+        return set(), set()  # Without names, brew vulns would scan every installed formula.
+    names = set(tokens)
+    severity_args = [] if severity == "unknown" else [f"--severity={severity}"]
+    proc = _brew_result(brew, ["vulns", "--fix-available", "--json", *severity_args, *tokens])
+    if proc.returncode not in (0, 1):
+        return set(), names
+    try:
+        report = json.loads(proc.stdout)
+        findings = report["findings"]
+        complete = report["complete"]
+        if not isinstance(findings, list) or not isinstance(complete, bool):
+            return set(), names
+        fixable: set[str] = set()
+        for finding in findings:
+            name, advisories = finding["formula"], finding["vulnerabilities"]
+            if not isinstance(name, str) or not isinstance(advisories, list):
+                return set(), names
+            if advisories:  # Findings with only patched advisories have no open vulnerability.
+                fixable.add(name)
+        unassessed: set[str] = set()
+        if not complete:
+            unassessed = set(report["skipped_formulae"]).union(report["outdated_without_sbom"], report["unscanned_formulae"])
+            if not unassessed or not unassessed.issubset(names):
+                return set(), names
+    except (json.JSONDecodeError, KeyError, TypeError):
+        return set(), names
+    if proc.returncode == 1 and not (fixable or unassessed):
+        return set(), names
+    return names.intersection(fixable).difference(unassessed), unassessed
 
 
 def _load_outdated_info(brew: str, outdated: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -851,7 +929,7 @@ def _leaf_cask_tokens(info_by_token: dict[str, dict[str, Any]]) -> frozenset[str
         for dependency_token in _transitive_runtime_dependency_tokens(token, info_by_token):
             if dependency_token in installed_cask_tokens:
                 non_leaf_cask_tokens.add(dependency_token)
-    return frozenset(installed_cask_tokens - non_leaf_cask_tokens)
+    return frozenset(installed_cask_tokens.difference(non_leaf_cask_tokens))
 
 
 @cache
@@ -865,13 +943,7 @@ def _tap_repo_path(tap: str) -> str | None:
     brew = shutil.which("brew")
     if brew is None:
         return None
-    proc = subprocess.run(
-        [brew, "--repo", tap],
-        check=False,
-        capture_output=True,
-        text=True,
-        env=_brew_env(),
-    )
+    proc = _brew_result(brew, ["--repo", tap])
     if proc.returncode != 0:
         return None
     path = proc.stdout.strip()
@@ -912,6 +984,7 @@ def _tap_file_release_timestamp(info: dict[str, Any]) -> datetime | None:
             ruby_source_path,
         ],
         check=False,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
     )
