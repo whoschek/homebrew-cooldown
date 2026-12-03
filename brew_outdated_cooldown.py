@@ -141,7 +141,7 @@ def main() -> int:
     )
     age_by_token = _build_age_by_token(outdated, info_by_token, ignored_tokens)
     if cli_args["ignore_age"]:
-        print("Ignored packages and their real ages:")
+        print("# Ignored packages and their real ages:")
         for token in sorted(ignore_age):
             age = age_by_token[token]
             label = _age_info_label(age["days"], source=age["source"])["label"]
@@ -157,7 +157,7 @@ def main() -> int:
     rendered_lines = _rendered_report_lines(lines, age_by_token)
     upgrade_candidates: list[str] = []
 
-    print("Leaf and non-leaf packages:")
+    print("# Leaf and non-leaf packages:")
     for line in rendered_lines:
         token = _extract_token(line)
         age_info = age_by_token.get(token)
@@ -173,7 +173,7 @@ def main() -> int:
     if vulnerable_severity != "none":
         print()
         print(
-            f"Leaf and non-leaf packages that are vulnerable and have a fix available [severity >= {vulnerable_severity}]:"
+            f"# Leaf and non-leaf packages that are vulnerable and have a fix available [severity >= {vulnerable_severity}]:"
         )
         if verbose_output:
             formula_lines = [line for line in rendered_lines if " < " in line]  # Homebrew displays " != " for casks.
@@ -201,7 +201,7 @@ def main() -> int:
         )
 
     print()
-    print("Leaf formulae and casks:")
+    print("# Leaf formulae and casks:")
     for line in rendered_lines:
         token = _extract_token(line)
         if token in selected_tokens:
@@ -210,10 +210,10 @@ def main() -> int:
     print()
     if upgrade_candidates:
         quoted = " ".join(shlex.quote(token) for token in upgrade_candidates)
-        print(f"Proposed upgrade command for leaf formulae and casks (not executed): brew upgrade --dry-run {quoted}")
+        print(f"# Proposed upgrade command for leaf formulae and casks (not executed): brew upgrade --dry-run {quoted}")
     else:
         print(
-            f"Proposed upgrade command for leaf formulae and casks (not executed): "
+            f"# Proposed upgrade command for leaf formulae and casks (not executed): "
             f"no packages satisfy --min-age-days={min_age_days}"
         )
     return 0
