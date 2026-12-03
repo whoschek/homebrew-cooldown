@@ -41,6 +41,7 @@ Homebrew would newly install during `brew upgrade`.
 
 Output sections:
 - Output section `Leaf and non-leaf packages`: lists every outdated entry reported by `brew outdated`.
+  With `--upstream-links`, each row includes GitHub advisory and release links or the package homepage.
 - Output section `Leaf and non-leaf packages that are vulnerable and have a fix available`: lists outdated formulae with an
   open OSV.dev vulnerability at or above `--vulnerable-severity` (`unknown|low|medium|high|critical|none`, default: `low`)
   for which a fix has been released. The outdated formulae are scanned together with `brew vulns --fix-available --json`.
@@ -80,6 +81,7 @@ from __future__ import (
 import argparse
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -134,7 +136,9 @@ def main() -> int:
     if not lines:
         return 0
 
-    info_by_token = _load_outdated_info(brew, outdated)
+    formula_names = [entry["name"] for entry in outdated.get("formulae", [])]
+    formula_by_name, cask_by_token = _load_root_metadata(brew, formula_names)
+    info_by_token = _load_outdated_info(brew, formula_by_name, cask_by_token)
     ignore_age = ignore_age.intersection(info_by_token)
     ignored_tokens = ignore_age.union(
         token for token, info in info_by_token.items() if not ignore_age.isdisjoint(_formula_identity_tokens(info))
@@ -156,11 +160,26 @@ def main() -> int:
     )
     rendered_lines = _rendered_report_lines(lines, age_by_token)
     upgrade_candidates: list[str] = []
+    formula_rows: list[tuple[str, list[str]]] = []
 
     print("# Leaf and non-leaf packages:")
-    for line in rendered_lines:
+    for index, line in enumerate(rendered_lines):
         token = _extract_token(line)
         age_info = age_by_token.get(token)
+        # Homebrew uses "<" for formulae and "!=" for casks. The JSON fallback lists formulae first.
+        is_formula = " < " in line if verbose_output else index < len(formula_names)
+        if is_formula:
+            # Homebrew groups installed kegs by full name, e.g. "jq (1.5, 1.6), user/tools/jq (1.7) < 1.8".
+            installed = line.partition(" < ")[0]
+            names = [_extract_token(group) for group in installed.split("), ")]
+            formula_rows.append((line, names))
+            metadata = formula_by_name
+        else:
+            names = [token]
+            metadata = cask_by_token
+        if cli_args["upstream_links"]:
+            urls = [url for name in names for url in _upstream_links(metadata.get(name, {}))]
+            line += f" ({' '.join(dict.fromkeys(urls)) or 'upstream URL unavailable'})"
         print(line)
         if (
             age_info is not None
@@ -175,18 +194,10 @@ def main() -> int:
         print(
             f"# Leaf and non-leaf packages that are vulnerable and have a fix available [severity >= {vulnerable_severity}]:"
         )
-        if verbose_output:
-            formula_lines = [line for line in rendered_lines if " < " in line]  # Homebrew displays " != " for casks.
-        else:
-            formula_lines = rendered_lines[: len(outdated.get("formulae", []))]  # Fallback renders formulae first.
-        formula_names = [entry["name"] for entry in outdated.get("formulae", [])]
         matches, unassessed = _find_vulnerable_formulae(brew, formula_names, vulnerable_severity)
-        if matches:
-            for line in formula_lines:
-                # Homebrew groups installed kegs by full name, e.g. "jq (1.5, 1.6), user/tools/jq (1.7) < 1.8".
-                installed = line.partition(" < ")[0]
-                if any(_extract_token(group) in matches for group in installed.split("), ")):
-                    print(line)
+        for line, names in formula_rows:
+            if not matches.isdisjoint(names):
+                print(line)
         if unassessed:
             print(f"##### Warning: Vulnerability scan incomplete for: {', '.join(sorted(unassessed))}")
         checked = len(set(formula_names) - unassessed)
@@ -248,6 +259,7 @@ class ParsedCliArgs(TypedDict):
     min_age_days: int
     ignore_age: frozenset[str]
     vulnerable_severity: str
+    upstream_links: bool
 
 
 def _parse_cli_args(args: list[str]) -> ParsedCliArgs:
@@ -274,11 +286,17 @@ def _parse_cli_args(args: list[str]) -> ParsedCliArgs:
         "Use 'unknown' to include both rated and unrated advisories, or 'none' to skip the vulnerability scan and omit its "
         "corresponding output section.",
     )
+    parser.add_argument(
+        "--upstream-links",
+        action="store_true",
+        help="Append upstream links in parentheses to each row in the 'Leaf and non-leaf packages' section.",
+    )
     namespace = parser.parse_args(args)
     return {
         "min_age_days": namespace.min_age_days,
         "ignore_age": namespace.ignore_age,
         "vulnerable_severity": namespace.vulnerable_severity,
+        "upstream_links": namespace.upstream_links,
     }
 
 
@@ -314,8 +332,8 @@ def _rendered_report_lines(
 ) -> list[str]:
     """Return report lines with age labels appended when known.
 
-    Assumes each verbose Homebrew line starts with the package token. Rendering the labels once keeps the leaf-only section
-    and the full report section byte-for-byte consistent.
+    Assumes each verbose Homebrew line starts with the package token. Rendering the labels once keeps ages consistent
+    across report sections.
     """
 
     rendered_lines: list[str] = []
@@ -411,7 +429,18 @@ def _find_vulnerable_formulae(brew: str, tokens: list[str], severity: str) -> tu
     return names.intersection(fixable).difference(unassessed), unassessed
 
 
-def _load_outdated_info(brew: str, outdated: dict[str, Any]) -> dict[str, dict[str, Any]]:
+def _load_root_metadata(brew: str, formula_names: list[str]) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Index outdated formulae by full name and installed casks by token so same-named packages stay distinct."""
+    formula_info = _run_brew_json(brew, ["info", "--json=v2", "--formula", *formula_names]) if formula_names else {}
+    cask_info = _run_brew_json(brew, ["info", "--json=v2", "--installed", "--cask"])
+    formulae = {f.get("full_name") or f["name"]: f for f in formula_info.get("formulae", [])}
+    casks = {c["token"]: c for c in cask_info.get("casks", [])}
+    return formulae, casks
+
+
+def _load_outdated_info(
+    brew: str, formulae: dict[str, dict[str, Any]], casks: dict[str, dict[str, Any]]
+) -> dict[str, dict[str, Any]]:
     """Load detailed Homebrew metadata for outdated roots and their runtime dependencies.
 
     Assumes formula payloads expose runtime formula dependencies while installed casks expose direct cask and formula
@@ -421,15 +450,9 @@ def _load_outdated_info(brew: str, outdated: dict[str, Any]) -> dict[str, dict[s
 
     info_by_token: dict[str, dict[str, Any]] = {}
 
-    formula_tokens = [entry["name"] for entry in outdated.get("formulae", [])]
-    if formula_tokens:
-        formula_info = _run_brew_json(brew, ["info", "--json=v2", *formula_tokens])
-        for entry in formula_info.get("formulae", []):
-            _index_formula_info(info_by_token, entry)
-
-    installed_cask_info = _run_brew_json(brew, ["info", "--json=v2", "--installed", "--cask"])
-    for entry in installed_cask_info.get("casks", []):
-        info_by_token[entry["token"]] = entry
+    for entry in formulae.values():
+        _index_formula_info(info_by_token, entry)
+    info_by_token.update(casks)
 
     attempted_formula_tokens: set[str] = set()
     attempted_cask_tokens: set[str] = set()
@@ -1004,6 +1027,25 @@ def _parse_iso8601(value: str) -> datetime:
     """
 
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def _upstream_links(info: dict[str, Any]) -> list[str]:
+    """Derive review links from Homebrew's upstream URLs, falling back to its homepage when no repository is recognizable."""
+    urls: dict[str, dict[str, Any] | None] = info.get("urls") or {}
+    head_url: str | None = (urls.get("head") or {}).get("url")
+    stable_url: str | None = (urls.get("stable") or {}).get("url")
+    homepage: str | None = info.get("homepage")
+    for url in [head_url, stable_url, info.get("url"), homepage]:
+        if isinstance(url, str):
+            match = re.match(
+                r"https://(github\.com|www\.github\.com|raw\.githubusercontent\.com)/([\w-]+/[\w.-]+)([/?#]|$)",
+                url,
+                re.ASCII,
+            )
+            if match:
+                repo = "https://github.com/" + match[2].removesuffix(".git")
+                return [f"{repo}/security/advisories", f"{repo}/releases"]
+    return [homepage] if homepage else []
 
 
 def _fallback_verbose_lines(outdated: dict[str, Any]) -> list[str]:
