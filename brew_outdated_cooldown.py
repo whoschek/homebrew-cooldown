@@ -209,13 +209,10 @@ def main() -> int:
 
     print()
     if upgrade_candidates:
-        quoted = " ".join(shlex.quote(token) for token in upgrade_candidates)
-        print(f"# Proposed upgrade command for leaf formulae and casks (not executed): brew upgrade --dry-run {quoted}")
+        upgrade_cmd = "brew upgrade --dry-run " + " ".join(shlex.quote(token) for token in upgrade_candidates)
     else:
-        print(
-            f"# Proposed upgrade command for leaf formulae and casks (not executed): "
-            f"no packages satisfy --min-age-days={min_age_days}"
-        )
+        upgrade_cmd = "<None>"
+    print(f"# Proposed upgrade command for leaf formulae and casks (not executed): {upgrade_cmd}")
     return 0
 
 
