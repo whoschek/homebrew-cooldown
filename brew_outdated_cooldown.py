@@ -120,25 +120,25 @@ def main() -> int:
     real ages for display while bypassing age checks; their transitive dependencies are still checked.
     """
 
-    brew = shutil.which("brew")
-    if not brew:
-        print("brew not found in PATH", file=sys.stderr)
-        return 1
-
     cli_args = _parse_cli_args(sys.argv[1:])
+    for command in ("brew", "git"):
+        if shutil.which(command) is None:
+            print(f"ERROR: {command} not found in PATH", file=sys.stderr)
+            return 1
+
     min_age_days = cli_args["min_age_days"]
     ignore_age = cli_args["ignore_age"]
-    outdated = _run_brew_json(brew, ["outdated", "--json=v2"])
-    verbose_output = _run_brew(brew, ["outdated", "--verbose"]).strip()
-    leaves_output = _run_brew(brew, ["leaves"])
+    outdated = _run_brew_json(["outdated", "--json=v2"])
+    verbose_output = _run_brew(["outdated", "--verbose"]).strip()
+    leaves_output = _run_brew(["leaves"])
     leaf_formula_tokens = frozenset(line.strip() for line in leaves_output.splitlines() if line.strip())
     lines = verbose_output.splitlines() if verbose_output else _fallback_verbose_lines(outdated)
     if not lines:
         return 0
 
     formula_names = [entry["name"] for entry in outdated.get("formulae", [])]
-    formula_by_name, cask_by_token = _load_root_metadata(brew, formula_names)
-    info_by_token = _load_outdated_info(brew, formula_by_name, cask_by_token)
+    formula_by_name, cask_by_token = _load_root_metadata(formula_names)
+    info_by_token = _load_outdated_info(formula_by_name, cask_by_token)
     ignore_age = ignore_age.intersection(info_by_token)
     ignored_tokens = ignore_age.union(
         token for token, info in info_by_token.items() if not ignore_age.isdisjoint(_formula_identity_tokens(info))
@@ -194,7 +194,7 @@ def main() -> int:
         print(
             f"# Leaf and non-leaf packages that are vulnerable and have a fix available [severity >= {vulnerable_severity}]:"
         )
-        matches, unassessed = _find_vulnerable_formulae(brew, formula_names, vulnerable_severity)
+        matches, unassessed = _find_vulnerable_formulae(formula_names, vulnerable_severity)
         for line, names in formula_rows:
             if not matches.isdisjoint(names):
                 print(line)
@@ -348,41 +348,41 @@ def _rendered_report_lines(
     return rendered_lines
 
 
-def _run_brew_json(brew: str, args: list[str]) -> dict[str, Any]:
+def _run_brew_json(args: list[str]) -> dict[str, Any]:
     """Run a Homebrew command and parse its stdout as a JSON object.
 
     Assumes the invoked subcommand emits JSON when the passed arguments request it. Rejecting non-object payloads keeps the
     downstream field access predictable.
     """
 
-    stdout = _run_brew(brew, args)
+    stdout = _run_brew(args)
     try:
         payload = json.loads(stdout)
     except json.JSONDecodeError as exc:
-        print(f"failed to parse JSON from: brew {' '.join(args)}", file=sys.stderr)
+        print(f"ERROR: failed to parse JSON from: brew {' '.join(args)}", file=sys.stderr)
         raise SystemExit(1) from exc
     if not isinstance(payload, dict):
-        print(f"expected JSON object from: brew {' '.join(args)}", file=sys.stderr)
+        print(f"ERROR: expected JSON object from: brew {' '.join(args)}", file=sys.stderr)
         raise SystemExit(1)
     return cast(dict[str, Any], payload)
 
 
-def _run_brew(brew: str, args: list[str]) -> str:
+def _run_brew(args: list[str]) -> str:
     """Return stdout for a Homebrew metadata query, inheriting stderr and propagating a nonzero exit status."""
 
-    proc = _brew_result(brew, args)
+    proc = _brew_result(args)
     if proc.returncode != 0:
         raise SystemExit(proc.returncode)
     return proc.stdout
 
 
-def _brew_result(brew: str, args: list[str], *, stderr: int | None = None) -> subprocess.CompletedProcess[str]:
+def _brew_result(args: list[str], *, stderr: int | None = None) -> subprocess.CompletedProcess[str]:
     """Run a Homebrew metadata query with auto-update disabled."""
     env = os.environ.copy()
     env["HOMEBREW_NO_AUTO_UPDATE"] = "1"
     env["HOMEBREW_NO_COLOR"] = "1"
     return subprocess.run(
-        [brew, *args],
+        ["brew", *args],
         check=False,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
@@ -392,7 +392,7 @@ def _brew_result(brew: str, args: list[str], *, stderr: int | None = None) -> su
     )
 
 
-def _find_vulnerable_formulae(brew: str, tokens: list[str], severity: str) -> tuple[set[str], set[str]]:
+def _find_vulnerable_formulae(tokens: list[str], severity: str) -> tuple[set[str], set[str]]:
     """Scan named outdated formulae once for open advisories with released fixes and report any unassessed names.
 
     Homebrew can exit 1 for findings or an incomplete scan. Its JSON coverage identifies findings based on stale recipes.
@@ -401,7 +401,7 @@ def _find_vulnerable_formulae(brew: str, tokens: list[str], severity: str) -> tu
         return set(), set()  # Without names, brew vulns would scan every installed formula.
     names = set(tokens)
     severity_args = [] if severity == "unknown" else [f"--severity={severity}"]
-    proc = _brew_result(brew, ["vulns", "--fix-available", "--json", *severity_args, *tokens])
+    proc = _brew_result(["vulns", "--fix-available", "--json", *severity_args, *tokens])
     if proc.returncode not in (0, 1):
         return set(), names
     try:
@@ -429,18 +429,16 @@ def _find_vulnerable_formulae(brew: str, tokens: list[str], severity: str) -> tu
     return names.intersection(fixable).difference(unassessed), unassessed
 
 
-def _load_root_metadata(brew: str, formula_names: list[str]) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+def _load_root_metadata(formula_names: list[str]) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
     """Index outdated formulae by full name and installed casks by token so same-named packages stay distinct."""
-    formula_info = _run_brew_json(brew, ["info", "--json=v2", "--formula", *formula_names]) if formula_names else {}
-    cask_info = _run_brew_json(brew, ["info", "--json=v2", "--installed", "--cask"])
+    formula_info = _run_brew_json(["info", "--json=v2", "--formula", *formula_names]) if formula_names else {}
+    cask_info = _run_brew_json(["info", "--json=v2", "--installed", "--cask"])
     formulae = {f.get("full_name") or f["name"]: f for f in formula_info.get("formulae", [])}
     casks = {c["token"]: c for c in cask_info.get("casks", [])}
     return formulae, casks
 
 
-def _load_outdated_info(
-    brew: str, formulae: dict[str, dict[str, Any]], casks: dict[str, dict[str, Any]]
-) -> dict[str, dict[str, Any]]:
+def _load_outdated_info(formulae: dict[str, dict[str, Any]], casks: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
     """Load detailed Homebrew metadata for outdated roots and their runtime dependencies.
 
     Assumes formula payloads expose runtime formula dependencies while installed casks expose direct cask and formula
@@ -464,12 +462,12 @@ def _load_outdated_info(
             break
         if pending_formula_tokens:
             attempted_formula_tokens.update(pending_formula_tokens)
-            dependency_info = _run_brew_json(brew, ["info", "--json=v2", *pending_formula_tokens])
+            dependency_info = _run_brew_json(["info", "--json=v2", *pending_formula_tokens])
             for entry in dependency_info.get("formulae", []):
                 _index_formula_info(info_by_token, entry)
         if pending_cask_tokens:
             attempted_cask_tokens.update(pending_cask_tokens)
-            dependency_info = _run_brew_json(brew, ["info", "--json=v2", "--cask", *pending_cask_tokens])
+            dependency_info = _run_brew_json(["info", "--json=v2", "--cask", *pending_cask_tokens])
             for entry in dependency_info.get("casks", []):
                 info_by_token[entry["token"]] = entry
         pending_formula_tokens, pending_cask_tokens = _collect_missing_runtime_dependency_tokens(info_by_token)
@@ -661,7 +659,7 @@ def _age_info_label(
         }
 
     if not isinstance(source, str) or not source:
-        raise ValueError("known ages require a source label")
+        raise ValueError("ERROR: known ages require a source label")
 
     label = _format_days_with_source(age_days, source)
     if newest_dependency is not None:
@@ -960,10 +958,7 @@ def _tap_repo_path(tap: str) -> str | None:
     calls when many packages come from the same tap.
     """
 
-    brew = shutil.which("brew")
-    if brew is None:
-        return None
-    proc = _brew_result(brew, ["--repo", tap])
+    proc = _brew_result(["--repo", tap])
     if proc.returncode != 0:
         return None
     path = proc.stdout.strip()
@@ -987,12 +982,9 @@ def _tap_file_release_timestamp(info: dict[str, Any]) -> datetime | None:
     if repo_path is None:
         return None
 
-    git = shutil.which("git")
-    if git is None:
-        return None
     proc = subprocess.run(
         [
-            git,
+            "git",
             "--no-optional-locks",
             "-C",
             repo_path,
